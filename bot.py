@@ -2,91 +2,55 @@
 import os
 import discord
 from google import genai
-from collections import defaultdict
 
-# API keys
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-# Gemini AI
-gemini = genai.Client(api_key=GEMINI_API_KEY)
-MODEL = "gemini-2.5-flash"
+print("Starting Eris...")
 
-# Discord setup
 intents = discord.Intents.default()
 intents.message_content = True
 
 client = discord.Client(intents=intents)
 
-# Short conversation memory for each channel
-history = defaultdict(list)
-
-PERSONALITY = """
-You are Eris, a friendly and intelligent AI companion.
-You are sweet, cheerful, caring, playful and helpful.
-You speak naturally like a real friend.
-Your answers should be clear and conversational.
-You can use emojis sometimes.
-Your creator is the person chatting with you.
-Your name is Eris.
-"""
+gemini = genai.Client(api_key=GEMINI_API_KEY)
 
 @client.event
 async def on_ready():
-    print(f"Eris is online! Logged in as {client.user}")
+    print(f"ERIS ONLINE: {client.user}")
 
 @client.event
 async def on_message(message):
+    print(f"MESSAGE RECEIVED: {message.content}")
 
-    # Ignore messages sent by bots
     if message.author.bot:
         return
 
-    user_message = message.content.strip()
-
-    if not user_message:
+    if not message.content.strip():
         return
 
-    # Keep recent conversation context
-    channel_id = message.channel.id
-    history[channel_id].append(
-        f"{message.author.display_name}: {user_message}"
-    )
+    try:
+        print("Connecting to Gemini...")
 
-    # Keep only the last 10 messages
-    history[channel_id] = history[channel_id][-10:]
-
-    conversation = "\n".join(history[channel_id])
-
-    prompt = f"""
-{PERSONALITY}
-
-Here is the recent conversation:
-{conversation}
-
-Reply to the latest message naturally.
-"""
-
-    async with message.channel.typing():
-        try:
+        async with message.channel.typing():
             response = await gemini.aio.models.generate_content(
-                model=MODEL,
-                contents=prompt
+                model="gemini-2.5-flash",
+                contents=(
+                    "You are Eris, a friendly, sweet and helpful AI companion. "
+                    "Reply naturally and warmly.\n\n"
+                    + message.content
+                )
             )
 
-            answer = response.text
+            reply = response.text
 
-            if not answer:
-                answer = "Hmm, I couldn't think of a reply. Try again! 💙"
+            if reply:
+                await message.reply(reply[:1900])
+                print("REPLY SENT!")
+            else:
+                print("Gemini returned an empty response.")
 
-            # Discord messages have a 2000-character limit
-            for i in range(0, len(answer), 1900):
-                await message.channel.send(answer[i:i + 1900])
-
-        except Exception as e:
-            print(f"Gemini error: {e}")
-            await message.channel.send(
-                "Oops! My AI brain is having trouble. Please try again later. 💙"
-            )
+    except Exception as e:
+        print(f"AI ERROR: {type(e).__name__}: {e}")
 
 client.run(DISCORD_TOKEN)

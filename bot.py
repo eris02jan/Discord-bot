@@ -54,3 +54,4 @@ async def on_message(message):
         print(f"AI ERROR: {type(e).__name__}: {e}")
 
 client.run(DISCORD_TOKEN)
+

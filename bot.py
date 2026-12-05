@@ -34,7 +34,7 @@ async def on_message(message):
 
         async with message.channel.typing():
             response = await gemini.aio.models.generate_content(
-                model="gemini-2.5-flash",
+               model="gemini-3.5-flash-lite",
                 contents=(
                     "You are Eris, a friendly, sweet and helpful AI companion. "
                     "Reply naturally and warmly.\n\n"

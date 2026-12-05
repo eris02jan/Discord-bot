@@ -3,9 +3,14 @@ import os
 import discord
 from google import genai
 
-# API KEYS
+# ==================================
+# ERIS - DISCORD AI BOT
+# ==================================
+
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+
+MODEL = "gemini-3.5-flash-lite"
 
 print("Starting Eris...")
 
@@ -16,27 +21,58 @@ if not DISCORD_TOKEN:
 if not GEMINI_API_KEY:
     raise ValueError("GEMINI_API_KEY is missing!")
 
-# Discord setup
+# ==================================
+# DISCORD CONFIGURATION
+# ==================================
+
 intents = discord.Intents.default()
 intents.message_content = True
 
 client = discord.Client(intents=intents)
 
-# Gemini setup
+# ==================================
+# GEMINI CONFIGURATION
+# ==================================
+
 gemini = genai.Client(api_key=GEMINI_API_KEY)
 
-MODEL = "gemini-3.5-flash-lite"
+# ==================================
+# ERIS PERSONALITY
+# ==================================
 
+SYSTEM_PROMPT = """
+You are Eris, a friendly AI assistant.
+
+Your personality:
+- Friendly, sweet and intelligent.
+- Helpful and conversational.
+- A little magical and playful.
+- Respond naturally like a real conversation.
+- Use emojis occasionally.
+- Keep answers clear and useful.
+"""
+
+# ==================================
+# BOT ONLINE EVENT
+# ==================================
 
 @client.event
 async def on_ready():
-    print(f"Eris is online! Logged in as {client.user}")
+    print("--------------------------------")
+    print("ERIS IS ONLINE!")
+    print(f"Logged in as: {client.user}")
+    print("Waiting for messages...")
+    print("--------------------------------")
 
+
+# ==================================
+# MESSAGE HANDLER
+# ==================================
 
 @client.event
 async def on_message(message):
 
-    # Ignore bots
+    # Ignore messages from bots
     if message.author.bot:
         return
 
@@ -44,13 +80,10 @@ async def on_message(message):
     if not message.content.strip():
         return
 
-    # Reply only when mentioned or in a DM
-    if client.user not in message.mentions and not isinstance(
-        message.channel, discord.DMChannel
-    ):
-        return
-
-    print(f"MESSAGE RECEIVED: {message.content}")
+    print(
+        f"MESSAGE RECEIVED: "
+        f"{message.author}: {message.content}"
+    )
 
     async with message.channel.typing():
 
@@ -59,27 +92,45 @@ async def on_message(message):
 
             response = await gemini.aio.models.generate_content(
                 model=MODEL,
-                contents=message.content
+                contents=(
+                    SYSTEM_PROMPT
+                    + "\n\nUser message: "
+                    + message.content
+                )
             )
 
             reply = response.text
 
             if not reply:
-                reply = "I'm sorry! I couldn't think of a reply."
+                reply = "My magic is a little quiet right now! 💙"
 
-            # Discord message limit is 2000 characters
+            # Send replies in chunks
             for i in range(0, len(reply), 1900):
-                await message.reply(reply[i:i + 1900])
+                await message.reply(
+                    reply[i:i + 1900]
+                )
 
             print("ERIS REPLIED SUCCESSFULLY!")
 
         except Exception as error:
-            print(f"AI ERROR: {error}")
 
-            await message.reply(
-                "I'm having a little trouble thinking right now. Please try again! 💙"
-            )
+            print(f"AI ERROR: {repr(error)}")
+
+            try:
+                await message.reply(
+                    "Oops! Something went wrong with my magic. "
+                    "Please try again! 💙"
+                )
+
+            except Exception as discord_error:
+                print(
+                    f"DISCORD ERROR: {repr(discord_error)}"
+                )
 
 
-# Start bot
+# ==================================
+# START ERIS
+# ==================================
+
 client.run(DISCORD_TOKEN)
+

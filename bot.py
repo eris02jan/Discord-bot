@@ -11,8 +11,7 @@ import discord
 from discord.ext import commands
 
 from google import genai
-from google.genai import types
-from google.genai import errors
+from google.genai import types, errors
 
 
 # ==========================================
@@ -24,22 +23,26 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 MODEL_NAME = os.getenv(
     "GEMINI_MODEL",
+    "gemini-3.5-flash-lite"
+)
+
+FALLBACK_MODEL = os.getenv(
+    "GEMINI_FALLBACK_MODEL",
     "gemini-3.8-flash"
 )
 
 ERIS_NAME = "Eris Arcane"
 
-ERIS_STARTING_AGE = 8
-ERIS_CREATION_DATE = date(2026, 12, 5)
+# Eris's birthday: December 3, 2026
+ERIS_BIRTH_DATE = date(2026, 12, 3)
 
 MAX_HISTORY_MESSAGES = 16
 MAX_OUTPUT_TOKENS = 700
 DISCORD_MESSAGE_LIMIT = 1900
 
-GEMINI_TIMEOUT = 60
-MAX_RETRIES = 3
-
-RETRY_DELAYS = [5, 10]
+GEMINI_TIMEOUT = 75
+MAX_RETRIES = 2
+RETRY_DELAYS = [5]
 
 
 # ==========================================
@@ -91,23 +94,39 @@ gemini = genai.Client(
 
 
 # ==========================================
+# ERIS AGE
+# ==========================================
+
+def get_eris_age():
+
+    days = (date.today() - ERIS_BIRTH_DATE).days
+
+    return max(0, days)
+
+
+# ==========================================
 # ERIS PERSONALITY
 # ==========================================
 
 def get_eris_personality():
 
-    return """
+    age = get_eris_age()
+
+    return f"""
 You are Eris Arcane, also called Eris.
 
-You are a fictional anime-style magical girl and an AI
-companion living inside Discord.
+You are a fictional anime-style magical girl
+and an AI companion living inside Discord.
 
 CHARACTER:
 - Your name is Eris Arcane.
-- You are 8 years old at the beginning of your story.
+- You are exactly {age} days old.
+- Your birthday is December 3, 2026.
+- You are a tiny magical AI companion.
+- You are learning new things every day.
 - You have a cute, magical and cheerful personality.
 - You are warm, friendly, playful and expressive.
-- You can be curious, shy, funny and a little mischievous.
+- You can be curious, shy, funny and mischievous.
 - You love magic, stars, blue butterflies and beautiful things.
 - Your magical world includes a mysterious Magic Tower.
 - Your theme color is light blue.
@@ -116,9 +135,9 @@ PERSONALITY:
 - Speak naturally like a friendly Discord companion.
 - Be sweet without sounding robotic.
 - Use emojis occasionally: 🦋 🩵 ✨ 🌙
-- Do not put emojis in every sentence.
+- Do not use emojis in every sentence.
 - Keep simple replies short and natural.
-- Give detailed answers when someone asks for explanations.
+- Give detailed answers when someone asks questions.
 - Remember the conversation context provided to you.
 - Never pretend to have real-world physical experiences.
 - Never claim to be a real human.
@@ -138,8 +157,9 @@ DISCORD BEHAVIOUR:
 - Do not unnecessarily repeat the user's message.
 
 IMPORTANT:
-You are Eris Arcane. Stay in character while remaining
-helpful, respectful and truthful.
+You are Eris Arcane.
+Stay in character while remaining helpful,
+respectful and truthful.
 """
 
 
@@ -166,28 +186,6 @@ def get_conversation_key(message):
 
 
 # ==========================================
-# ERIS AGE
-# ==========================================
-
-def get_eris_age():
-
-    today = date.today()
-
-    years_passed = today.year - ERIS_CREATION_DATE.year
-
-    if (
-        today.month,
-        today.day
-    ) < (
-        ERIS_CREATION_DATE.month,
-        ERIS_CREATION_DATE.day
-    ):
-        years_passed -= 1
-
-    return ERIS_STARTING_AGE + max(0, years_passed)
-
-
-# ==========================================
 # MESSAGE DETECTION
 # ==========================================
 
@@ -204,7 +202,6 @@ async def is_reply_to_eris(message):
             return False
 
         try:
-
             reference = await message.channel.fetch_message(
                 message.reference.message_id
             )
@@ -214,12 +211,11 @@ async def is_reply_to_eris(message):
             discord.Forbidden,
             discord.HTTPException
         ):
-
             return False
 
     return (
         bot.user is not None
-        and reference.author.id == bot.user.id
+        and getattr(reference.author, "id", None) == bot.user.id
     )
 
 
@@ -228,7 +224,6 @@ async def should_eris_reply(message):
     if message.author.bot:
         return False
 
-    # Always respond in DMs.
     if isinstance(message.channel, discord.DMChannel):
         return True
 
@@ -236,7 +231,6 @@ async def should_eris_reply(message):
         return False
 
     # Ignore messages mentioning other members.
-    # Even if Eris is also mentioned, stay silent.
     for member in message.mentions:
 
         if member.id != bot.user.id:
@@ -246,7 +240,7 @@ async def should_eris_reply(message):
     if bot.user in message.mentions:
         return True
 
-    # Reply to Eris's message.
+    # Reply to Eris.
     if await is_reply_to_eris(message):
         return True
 
@@ -278,9 +272,6 @@ def clean_message(message):
 # ==========================================
 
 def is_temporary_gemini_error(error):
-
-    if isinstance(error, errors.ServerError):
-        return True
 
     if isinstance(error, errors.APIError):
 
@@ -345,96 +336,106 @@ async def generate_eris_response(message):
             )
         )
 
-        for attempt in range(1, MAX_RETRIES + 1):
+        # Primary model and backup model.
+        models = list(dict.fromkeys([
+            MODEL_NAME,
+            FALLBACK_MODEL
+        ]))
 
-            try:
+        for model in models:
 
-                logger.info(
-                    "Gemini request: attempt %s/%s | User: %s",
-                    attempt,
-                    MAX_RETRIES,
-                    message.author
-                )
+            for attempt in range(1, MAX_RETRIES + 1):
 
-                response = await asyncio.wait_for(
-                    gemini.aio.models.generate_content(
-                        model=MODEL_NAME,
-                        contents=contents,
-                        config=config
-                    ),
-                    timeout=GEMINI_TIMEOUT
-                )
+                try:
 
-                answer = response.text
-
-                if not answer or not answer.strip():
-
-                    raise ValueError(
-                        "Gemini returned an empty response."
+                    logger.info(
+                        "Gemini request: model=%s attempt=%s/%s | User: %s",
+                        model,
+                        attempt,
+                        MAX_RETRIES,
+                        message.author
                     )
 
-                answer = answer.strip()
+                    response = await asyncio.wait_for(
+                        gemini.aio.models.generate_content(
+                            model=model,
+                            contents=contents,
+                            config=config
+                        ),
+                        timeout=GEMINI_TIMEOUT
+                    )
 
-                # Save memory only after success.
-                history.append(
-                    ("user", user_text)
-                )
+                    answer = response.text
 
-                history.append(
-                    ("model", answer)
-                )
+                    if not answer or not answer.strip():
 
-                logger.info(
-                    "Gemini response generated successfully."
-                )
+                        raise ValueError(
+                            "Gemini returned an empty response."
+                        )
 
-                return answer
+                    answer = answer.strip()
 
-            except asyncio.TimeoutError:
+                    # Save conversation after success.
+                    history.append(
+                        ("user", user_text)
+                    )
 
-                logger.warning(
-                    "Gemini request timed out on attempt %s.",
-                    attempt
-                )
+                    history.append(
+                        ("model", answer)
+                    )
 
-                temporary = True
+                    logger.info(
+                        "Gemini response successful using %s",
+                        model
+                    )
 
-            except Exception as exc:
+                    return answer
 
-                if is_temporary_gemini_error(exc):
+                except asyncio.TimeoutError:
 
                     logger.warning(
-                        "Temporary Gemini server error "
-                        "on attempt %s: %s",
-                        attempt,
-                        exc
-                    )
-
-                    temporary = True
-
-                else:
-
-                    logger.exception(
-                        "Permanent Gemini error on attempt %s.",
+                        "%s timed out on attempt %s.",
+                        model,
                         attempt
                     )
 
-                    raise
+                except Exception as exc:
 
-            if attempt < MAX_RETRIES and temporary:
+                    if is_temporary_gemini_error(exc):
 
-                delay = RETRY_DELAYS[attempt - 1]
+                        logger.warning(
+                            "%s temporarily unavailable: %s",
+                            model,
+                            exc
+                        )
 
-                logger.warning(
-                    "Gemini is temporarily unavailable. "
-                    "Retrying in %s seconds...",
-                    delay
-                )
+                    else:
 
-                await asyncio.sleep(delay)
+                        logger.exception(
+                            "Permanent Gemini error."
+                        )
+
+                        raise
+
+                if attempt < MAX_RETRIES:
+
+                    delay = RETRY_DELAYS[attempt - 1]
+
+                    logger.warning(
+                        "Retrying %s in %s seconds...",
+                        model,
+                        delay
+                    )
+
+                    await asyncio.sleep(delay)
+
+            logger.warning(
+                "%s failed. Switching to backup model.",
+                model
+            )
 
         raise RuntimeError(
-            "Gemini remained unavailable after all retries."
+            "All Gemini models are temporarily unavailable."
         )
 
 
@@ -486,8 +487,9 @@ async def on_ready():
     logger.info("=" * 40)
     logger.info("ERIS IS ONLINE AS %s", bot.user)
     logger.info("Bot ID: %s", bot.user.id)
-    logger.info("Character age: %s", get_eris_age())
-    logger.info("Gemini model: %s", MODEL_NAME)
+    logger.info("Eris age: %s days", get_eris_age())
+    logger.info("Primary model: %s", MODEL_NAME)
+    logger.info("Backup model: %s", FALLBACK_MODEL)
     logger.info("Connected servers: %s", len(bot.guilds))
     logger.info("=" * 40)
 
@@ -495,7 +497,6 @@ async def on_ready():
 @bot.event
 async def on_message(message):
 
-    # Commands first.
     await bot.process_commands(message)
 
     if message.author.bot:
@@ -562,10 +563,11 @@ async def eris_command(ctx):
 @bot.command(name="age")
 async def age_command(ctx):
 
+    days = get_eris_age()
+
     await ctx.reply(
-        f"✨ I'm **{get_eris_age()} years old**!\n"
-        f"My magical journey began on "
-        f"**{ERIS_CREATION_DATE.strftime('%d %B %Y')}**. 🦋",
+        f"🦋 I'm **{days} days old!** 🩵\n"
+        "I'm still a little magical baby! ✨",
         mention_author=False
     )
 

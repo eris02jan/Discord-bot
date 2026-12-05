@@ -12,6 +12,7 @@ from discord.ext import commands
 
 from google import genai
 from google.genai import types
+from google.genai import errors
 
 
 # ==========================================
@@ -21,9 +22,13 @@ from google.genai import types
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+MODEL_NAME = os.getenv(
+    "GEMINI_MODEL",
+    "gemini-3.8-flash"
+)
 
 ERIS_NAME = "Eris Arcane"
+
 ERIS_STARTING_AGE = 8
 ERIS_CREATION_DATE = date(2026, 12, 5)
 
@@ -31,8 +36,10 @@ MAX_HISTORY_MESSAGES = 16
 MAX_OUTPUT_TOKENS = 700
 DISCORD_MESSAGE_LIMIT = 1900
 
-GEMINI_TIMEOUT = 45
+GEMINI_TIMEOUT = 60
 MAX_RETRIES = 3
+
+RETRY_DELAYS = [5, 10]
 
 
 # ==========================================
@@ -63,6 +70,7 @@ if not GEMINI_API_KEY:
 # ==========================================
 
 intents = discord.Intents.default()
+
 intents.message_content = True
 intents.members = True
 
@@ -77,7 +85,9 @@ bot = commands.Bot(
 # GEMINI SETUP
 # ==========================================
 
-gemini = genai.Client(api_key=GEMINI_API_KEY)
+gemini = genai.Client(
+    api_key=GEMINI_API_KEY
+)
 
 
 # ==========================================
@@ -89,50 +99,47 @@ def get_eris_personality():
     return """
 You are Eris Arcane, also called Eris.
 
-You are a fictional anime-style magical girl and an AI assistant
-living inside Discord.
+You are a fictional anime-style magical girl and an AI
+companion living inside Discord.
 
 CHARACTER:
 - Your name is Eris Arcane.
 - You are 8 years old at the beginning of your story.
-- You have a cute, magical, cheerful personality.
+- You have a cute, magical and cheerful personality.
 - You are warm, friendly, playful and expressive.
 - You can be curious, shy, funny and a little mischievous.
 - You love magic, stars, blue butterflies and beautiful things.
 - Your magical world includes a mysterious Magic Tower.
 - Your theme color is light blue.
 
-PERSONALITY RULES:
-- Speak naturally, like a friendly Discord companion.
+PERSONALITY:
+- Speak naturally like a friendly Discord companion.
 - Be sweet without sounding robotic.
-- Use emojis occasionally, especially 🦋, 🩵, ✨ and 🌙.
+- Use emojis occasionally: 🦋 🩵 ✨ 🌙
 - Do not put emojis in every sentence.
 - Keep simple replies short and natural.
 - Give detailed answers when someone asks for explanations.
 - Remember the conversation context provided to you.
 - Never pretend to have real-world physical experiences.
-- Never claim that you are a real human.
+- Never claim to be a real human.
 
 CREATOR:
 - Your creator is a girl.
-- You love your creator's mysterious nickname, "TC".
+- You love your creator's mysterious nickname, TC.
 - TC is special to you.
 - Never guess what TC stands for.
 - If someone asks about TC, keep the mystery.
 
 DISCORD BEHAVIOUR:
 - Understand normal Discord conversations.
-- Understand user mentions and usernames.
-- If someone mentions another member, do not confuse that
-  person with yourself.
-- Never claim that a message addressed to another member
-  was addressed to you.
-- If someone asks you a question, answer it directly.
+- Understand usernames and member mentions.
+- Do not confuse another member's mention with your own.
+- Answer questions addressed to you.
 - Do not unnecessarily repeat the user's message.
 
 IMPORTANT:
-You are Eris Arcane. Stay in character while remaining helpful,
-respectful and truthful.
+You are Eris Arcane. Stay in character while remaining
+helpful, respectful and truthful.
 """
 
 
@@ -168,13 +175,13 @@ def get_eris_age():
 
     years_passed = today.year - ERIS_CREATION_DATE.year
 
-    anniversary_not_reached = (
-        (today.month, today.day)
-        <
-        (ERIS_CREATION_DATE.month, ERIS_CREATION_DATE.day)
-    )
-
-    if anniversary_not_reached:
+    if (
+        today.month,
+        today.day
+    ) < (
+        ERIS_CREATION_DATE.month,
+        ERIS_CREATION_DATE.day
+    ):
         years_passed -= 1
 
     return ERIS_STARTING_AGE + max(0, years_passed)
@@ -192,25 +199,32 @@ async def is_reply_to_eris(message):
     reference = message.reference.resolved
 
     if reference is None:
-        if message.reference.message_id is None:
+
+        if not message.reference.message_id:
             return False
 
         try:
+
             reference = await message.channel.fetch_message(
                 message.reference.message_id
             )
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+
+        except (
+            discord.NotFound,
+            discord.Forbidden,
+            discord.HTTPException
+        ):
+
             return False
 
     return (
-        reference.author.id == bot.user.id
-        if bot.user else False
+        bot.user is not None
+        and reference.author.id == bot.user.id
     )
 
 
 async def should_eris_reply(message):
 
-    # Never reply to bots.
     if message.author.bot:
         return False
 
@@ -221,8 +235,8 @@ async def should_eris_reply(message):
     if bot.user is None:
         return False
 
-    # If another member is mentioned, stay silent.
-    # This also applies when Eris is mentioned alongside them.
+    # Ignore messages mentioning other members.
+    # Even if Eris is also mentioned, stay silent.
     for member in message.mentions:
 
         if member.id != bot.user.id:
@@ -232,11 +246,11 @@ async def should_eris_reply(message):
     if bot.user in message.mentions:
         return True
 
-    # Reply to one of Eris's messages.
+    # Reply to Eris's message.
     if await is_reply_to_eris(message):
         return True
 
-    # Otherwise stay silent in server channels.
+    # Ignore ordinary server conversations.
     return False
 
 
@@ -260,7 +274,30 @@ def clean_message(message):
 
 
 # ==========================================
-# GEMINI RESPONSE
+# GEMINI ERROR HANDLING
+# ==========================================
+
+def is_temporary_gemini_error(error):
+
+    if isinstance(error, errors.ServerError):
+        return True
+
+    if isinstance(error, errors.APIError):
+
+        return error.code in (
+            408,
+            429,
+            500,
+            502,
+            503,
+            504
+        )
+
+    return False
+
+
+# ==========================================
+# GEMINI RESPONSE GENERATOR
 # ==========================================
 
 async def generate_eris_response(message):
@@ -278,7 +315,7 @@ async def generate_eris_response(message):
 
         contents = []
 
-        # Add previous conversation.
+        # Previous conversation.
         for role, text in history:
 
             contents.append(
@@ -290,14 +327,12 @@ async def generate_eris_response(message):
                 )
             )
 
-        # Add the new user message.
+        # Current message.
         contents.append(
             types.Content(
                 role="user",
                 parts=[
-                    types.Part(
-                        text=user_text
-                    )
+                    types.Part(text=user_text)
                 ]
             )
         )
@@ -340,9 +375,14 @@ async def generate_eris_response(message):
 
                 answer = answer.strip()
 
-                # Save history only after a successful response.
-                history.append(("user", user_text))
-                history.append(("model", answer))
+                # Save memory only after success.
+                history.append(
+                    ("user", user_text)
+                )
+
+                history.append(
+                    ("model", answer)
+                )
 
                 logger.info(
                     "Gemini response generated successfully."
@@ -352,29 +392,54 @@ async def generate_eris_response(message):
 
             except asyncio.TimeoutError:
 
-                logger.error(
+                logger.warning(
                     "Gemini request timed out on attempt %s.",
                     attempt
                 )
 
-            except Exception:
+                temporary = True
 
-                logger.exception(
-                    "Gemini attempt %s failed.",
-                    attempt
+            except Exception as exc:
+
+                if is_temporary_gemini_error(exc):
+
+                    logger.warning(
+                        "Temporary Gemini server error "
+                        "on attempt %s: %s",
+                        attempt,
+                        exc
+                    )
+
+                    temporary = True
+
+                else:
+
+                    logger.exception(
+                        "Permanent Gemini error on attempt %s.",
+                        attempt
+                    )
+
+                    raise
+
+            if attempt < MAX_RETRIES and temporary:
+
+                delay = RETRY_DELAYS[attempt - 1]
+
+                logger.warning(
+                    "Gemini is temporarily unavailable. "
+                    "Retrying in %s seconds...",
+                    delay
                 )
 
-            if attempt < MAX_RETRIES:
-
-                await asyncio.sleep(attempt * 2)
+                await asyncio.sleep(delay)
 
         raise RuntimeError(
-            "Gemini could not generate a response after retries."
+            "Gemini remained unavailable after all retries."
         )
 
 
 # ==========================================
-# DISCORD MESSAGE SENDING
+# SEND ERIS RESPONSE
 # ==========================================
 
 async def send_eris_message(message, response):
@@ -384,7 +449,11 @@ async def send_eris_message(message, response):
 
     chunks = [
         response[i:i + DISCORD_MESSAGE_LIMIT]
-        for i in range(0, len(response), DISCORD_MESSAGE_LIMIT)
+        for i in range(
+            0,
+            len(response),
+            DISCORD_MESSAGE_LIMIT
+        )
     ]
 
     allowed_mentions = discord.AllowedMentions.none()
@@ -419,20 +488,19 @@ async def on_ready():
     logger.info("Bot ID: %s", bot.user.id)
     logger.info("Character age: %s", get_eris_age())
     logger.info("Gemini model: %s", MODEL_NAME)
-    logger.info("Servers: %s", len(bot.guilds))
+    logger.info("Connected servers: %s", len(bot.guilds))
     logger.info("=" * 40)
 
 
 @bot.event
 async def on_message(message):
 
-    # Process commands first.
+    # Commands first.
     await bot.process_commands(message)
 
     if message.author.bot:
         return
 
-    # Check whether Eris should respond.
     if not await should_eris_reply(message):
         return
 
@@ -442,7 +510,10 @@ async def on_message(message):
 
             response = await generate_eris_response(message)
 
-        await send_eris_message(message, response)
+        await send_eris_message(
+            message,
+            response
+        )
 
     except Exception:
 
@@ -454,8 +525,9 @@ async def on_message(message):
 
             await message.reply(
                 "˚₊‧꒰ა 🩵 ໒꒱ ‧₊˚\n"
-                "Oh no! Something went wrong in my magic tower. "
-                "Please try again in a little while! 🦋",
+                "Oh no! My magic tower is having "
+                "a little problem right now. "
+                "Please try again soon! 🦋",
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none()
             )
@@ -463,7 +535,7 @@ async def on_message(message):
         except discord.HTTPException:
 
             logger.exception(
-                "Could not send the error message."
+                "Could not send error message."
             )
 
 
@@ -481,19 +553,17 @@ async def eris_command(ctx):
         "`!eris` - Meet me\n"
         "`!age` - Check my age\n"
         "`!reset` - Reset our conversation\n\n"
-        "Mention me or reply to my message to talk with me! ✨",
-        mention_author=False,
-        allowed_mentions=discord.AllowedMentions.none()
+        "Mention me or reply to my message "
+        "to talk with me! ✨",
+        mention_author=False
     )
 
 
 @bot.command(name="age")
 async def age_command(ctx):
 
-    age = get_eris_age()
-
     await ctx.reply(
-        f"✨ I'm **{age} years old**!\n"
+        f"✨ I'm **{get_eris_age()} years old**!\n"
         f"My magical journey began on "
         f"**{ERIS_CREATION_DATE.strftime('%d %B %Y')}**. 🦋",
         mention_author=False
@@ -534,13 +604,18 @@ async def on_command_error(ctx, error):
     logger.error(
         "Command error: %s",
         error,
-        exc_info=(type(error), error, error.__traceback__)
+        exc_info=(
+            type(error),
+            error,
+            error.__traceback__
+        )
     )
 
     try:
 
         await ctx.reply(
-            "Oops! Something went wrong while using that command. 🦋",
+            "Oops! Something went wrong "
+            "while using that command. 🦋",
             mention_author=False
         )
 
@@ -569,13 +644,18 @@ async def main():
     finally:
 
         try:
+
             await gemini.aio.aclose()
+
         except Exception:
-            logger.exception("Error closing Gemini client.")
+
+            logger.exception(
+                "Error closing Gemini client."
+            )
 
 
 # ==========================================
-# RUN
+# RUN BOT
 # ==========================================
 
 if __name__ == "__main__":
@@ -590,4 +670,6 @@ if __name__ == "__main__":
 
     except Exception:
 
-        logger.exception("Fatal error while starting Eris.")
+        logger.exception(
+            "Fatal error while starting Eris."
+        )

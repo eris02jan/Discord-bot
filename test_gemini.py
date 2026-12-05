@@ -4,13 +4,16 @@ import asyncio
 from google import genai
 
 async def main():
+    api_key = os.getenv("GEMINI_API_KEY")
 
-    client = genai.Client(
-        api_key=os.getenv("GEMINI_API_KEY")
-    )
+    if not api_key:
+        print("ERROR: GEMINI_API_KEY is missing!")
+        return
+
+    client = genai.Client(api_key=api_key)
 
     try:
-        print("Connecting to Gemini...")
+        print("🦋 Connecting to Gemini...")
 
         response = await asyncio.wait_for(
             client.aio.models.generate_content(
@@ -24,7 +27,7 @@ async def main():
         )
 
         print("SUCCESS!")
-        print(response.text)
+        print("Eris:", response.text)
 
     except Exception as error:
         print("FAILED!")
@@ -33,6 +36,5 @@ async def main():
 
     finally:
         await client.aio.aclose()
-
 
 asyncio.run(main())

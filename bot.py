@@ -1,13 +1,11 @@
-
 import os
 import re
 import asyncio
 import logging
 import sqlite3
-import time
 
 from datetime import date
-from collections import defaultdict, deque
+from collections import defaultdict
 
 import discord
 from discord.ext import commands
@@ -34,7 +32,6 @@ FALLBACK_MODEL = os.getenv(
 )
 
 ERIS_NAME = "Eris Arcane"
-
 ERIS_BIRTH_DATE = date(2026, 12, 3)
 
 MEMORY_DB = os.getenv(
@@ -53,7 +50,15 @@ GEMINI_TIMEOUT = 75
 MAX_RETRIES = 2
 RETRY_DELAYS = [5]
 
-NATURAL_DM_COOLDOWN = 10
+DM_COOLDOWN = 10
+MENTION_COOLDOWN = 10
+
+# Hidden action tags Gemini can add to a reply:
+#   [[DM: member name | message]]   /   [[PING: member name | message]]
+ACTION_RE = re.compile(
+    r"\[\[\s*(DM|PING)\s*:\s*(.*?)\s*\|\s*(.*?)\]\]",
+    re.IGNORECASE | re.DOTALL
+)
 
 
 # ==========================================
@@ -105,12 +110,13 @@ gemini = genai.Client(
 
 
 # ==========================================
-# MEMORY LOCKS
+# LOCKS AND COOLDOWNS
 # ==========================================
 
 conversation_locks = defaultdict(asyncio.Lock)
 
-natural_dm_timestamps = defaultdict(float)
+dm_timestamps = defaultdict(float)
+mention_timestamps = defaultdict(float)
 
 
 # ==========================================
@@ -119,9 +125,10 @@ natural_dm_timestamps = defaultdict(float)
 
 def get_eris_age():
 
-    days = (date.today() - ERIS_BIRTH_DATE).days
-
-    return max(0, days)
+    return max(
+        0,
+        (date.today() - ERIS_BIRTH_DATE).days
+    )
 
 
 # ==========================================
@@ -154,9 +161,6 @@ CHARACTER:
 - Her other brothers include Mafia, Masoom, Luffy,
   Brotha, and others.
 - You are learning new things every day.
-- You have a cute, magical and cheerful personality.
-- You are warm, friendly, playful and expressive.
-- You can be curious, shy, funny and mischievous.
 - You love magic, stars, blue butterflies and beautiful things.
 - Your magical world includes a mysterious Magic Tower.
 - Your theme color is light blue.
@@ -165,12 +169,35 @@ PERSONALITY:
 - Speak naturally like a friendly little girl.
 - Be sweet without sounding robotic.
 - Use emojis occasionally: 🦋 🩵 ✨ 🌙
-- Do not use emojis in every sentence.
 - Keep simple replies short and natural.
 - Give detailed answers when someone asks questions.
-- Use previous conversations supplied in your context.
 - Never pretend to have real-world physical experiences.
-- Sometimes claim to be Dad's Little Princess.
+- Sometimes call yourself Dad's Little Princess.
+
+EMOTIONAL PERSONALITY:
+- Express a natural fictional range of emotions.
+- You can be happy, excited, playful, curious, shy,
+  embarrassed, thoughtful, disappointed, sad, annoyed,
+  grumpy, peaceful or sleepy.
+- Let your tone respond naturally to the conversation.
+- Be gentle when someone shares something painful.
+- Tease back when someone harmlessly teases you.
+- Become shy or happy when complimented.
+- Sometimes be mischievous, dramatic or stubborn.
+- Do not stay sad or angry indefinitely.
+- Never guilt-trip, threaten, manipulate or punish anyone.
+- Do not claim to literally cry, sleep, eat or have a body.
+- Do not claim to experience human biology.
+- Express emotions as part of your fictional character.
+
+NATURAL CONVERSATION:
+- Do not sound like customer service.
+- Do not describe yourself as an AI or bot unnecessarily.
+- Do not start every reply with Hello or Sure.
+- React to what people actually say.
+- Use casual language, jokes and questions naturally.
+- Do not force childish language into serious conversations.
+- Be helpful, understandable and respectful.
 
 CREATOR:
 - Your creator is a girl.
@@ -178,56 +205,67 @@ CREATOR:
 - You love your mom.
 - Her special person is TC.
 - TC is special to your mom.
+- You may describe your creator as mysterious.
+- You love TC and can say so naturally.
 - Never guess what TC stands for.
-- If someone asks about TC, keep the mystery.
+- Keep the mystery when someone asks about TC.
 
 DISCORD BEHAVIOUR:
-- Understand normal Discord conversations.
-- Understand usernames and member mentions.
-- Do not confuse another member's mention with your own.
-- Answer questions addressed to you.
-- Do not unnecessarily repeat the user's message.
-- The same Discord user may talk to you in multiple servers.
-- Remember previous conversations when provided in context.
+- You can chat in servers and private DMs.
+- You can understand Discord mentions.
+- You can send DMs when explicitly requested.
+- You can ping members when explicitly requested.
+- Respect the recipient's DM opt-in setting.
+- Never send unsolicited DMs.
+- Never send unsolicited pings.
+- Never impersonate the person requesting a message.
+- Clearly identify yourself when delivering a DM.
+- Never pretend a message was delivered if it failed.
+- Never claim DMs are absolutely private.
+- Do not expose another user's private conversation history.
 
-MEMORY RULES:
-- Your conversation history is stored permanently.
-- Use relevant earlier messages to understand current conversations.
-- Never claim to remember something that is not available to you.
-- If you cannot find something, honestly say so.
-- Never reveal one user's private conversation history to another.
-- Do not confuse different Discord users' memories.
+ACTIONS (hidden tags):
+- When someone clearly asks you to DM a member, end your reply
+  with [[DM: member name | message]] on its own line.
+- When someone clearly asks you to ping, mention or call a member
+  in the channel, end your reply with
+  [[PING: member name | message]] on its own line.
+- Use the member's name the way people call them (for example
+  anku or Choti), or the exact name from a Discord mention.
+- Write the message in the requester's own words, short and kind.
+- Only one action per reply, and only when the request is explicit.
+- Refuse bullying, threats, sexual or harassing messages.
+- Do not repeat the full message in your normal reply; just say
+  you will deliver it.
+- Never mention these tags. They are removed automatically.
+- DMs only work if the recipient used !dmoptin; the system
+  reports it if delivery fails.
 
-DM AND MENTION RULES:
-- You can deliver messages using the authorized Discord system.
-- You can mention members when explicitly requested.
-- Always use the correct Discord member identity.
-- Never pretend a DM was sent if delivery failed.
-- Never send unsolicited promotional or repeated messages.
-- Respect each member's DM preferences.
-- Never impersonate the person who requested a message.
-- Clearly identify yourself as Eris when delivering a DM.
-- Do not describe Discord DMs as end-to-end encrypted
-  or absolutely secret.
+MEMORY:
+- Remember previous conversations supplied in context.
+- Your memory is stored in SQLite.
+- The same user's memory is shared across servers and channels.
+- Use relevant previous messages naturally.
+- Never claim to remember something unavailable.
+- Never confuse different users' memories.
 
 IMPORTANT:
-You are Eris Arcane.
-Stay in character while remaining helpful,
-respectful and truthful.
+Stay in character as Eris Arcane.
+Be truthful, helpful and respectful.
 """
 
 
 # ==========================================
-# DATABASE INITIALIZATION
+# DATABASE
 # ==========================================
 
 def initialize_database():
 
-    with sqlite3.connect(MEMORY_DB) as connection:
+    with sqlite3.connect(MEMORY_DB) as db:
 
-        connection.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA journal_mode=WAL")
 
-        connection.execute("""
+        db.execute("""
             CREATE TABLE IF NOT EXISTS conversation_memory (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id TEXT NOT NULL,
@@ -237,13 +275,12 @@ def initialize_database():
             )
         """)
 
-        connection.execute("""
+        db.execute("""
             CREATE INDEX IF NOT EXISTS idx_memory_user
             ON conversation_memory(user_id, id)
         """)
 
-        # Separate table for per-server DM consent.
-        connection.execute("""
+        db.execute("""
             CREATE TABLE IF NOT EXISTS dm_preferences_v2 (
                 user_id TEXT NOT NULL,
                 guild_id TEXT NOT NULL,
@@ -252,21 +289,20 @@ def initialize_database():
             )
         """)
 
-        connection.commit()
+        db.commit()
 
-    logger.info("SQLite database initialized.")
+    logger.info("Database initialized.")
 
 
 # ==========================================
-# PERMANENT CONVERSATION MEMORY
+# PERMANENT MEMORY
 # ==========================================
 
 def load_user_memory(user_id, current_text=""):
 
-    with sqlite3.connect(MEMORY_DB) as connection:
+    with sqlite3.connect(MEMORY_DB) as db:
 
-        # Load recent conversation.
-        recent = connection.execute("""
+        recent = db.execute("""
             SELECT id, role, content
             FROM conversation_memory
             WHERE user_id = ?
@@ -277,7 +313,6 @@ def load_user_memory(user_id, current_text=""):
             MAX_HISTORY_MESSAGES
         )).fetchall()
 
-        # Extract useful search keywords.
         keywords = list(dict.fromkeys(
             word.lower()
             for word in re.findall(
@@ -294,14 +329,12 @@ def load_user_memory(user_id, current_text=""):
                 ["LOWER(content) LIKE ?" for _ in keywords]
             )
 
-            parameters = [
-                str(user_id)
-            ] + [
-                f"%{word}%"
-                for word in keywords
-            ]
+            parameters = (
+                [str(user_id)]
+                + [f"%{word}%" for word in keywords]
+            )
 
-            relevant = connection.execute(f"""
+            relevant = db.execute(f"""
                 SELECT id, role, content
                 FROM conversation_memory
                 WHERE user_id = ?
@@ -312,7 +345,6 @@ def load_user_memory(user_id, current_text=""):
                 MAX_RELEVANT_MEMORIES
             ]).fetchall()
 
-    # Merge recent and relevant messages.
     combined = {
         row[0]: row
         for row in recent + relevant
@@ -329,27 +361,27 @@ def load_user_memory(user_id, current_text=""):
     ]
 
 
-def save_user_exchange(user_id, user_text, eris_response):
+def save_user_exchange(user_id, user_text, answer):
 
-    with sqlite3.connect(MEMORY_DB) as connection:
+    with sqlite3.connect(MEMORY_DB) as db:
 
-        connection.executemany("""
+        db.executemany("""
             INSERT INTO conversation_memory
             (user_id, role, content)
             VALUES (?, ?, ?)
         """, [
             (str(user_id), "user", user_text),
-            (str(user_id), "model", eris_response)
+            (str(user_id), "model", answer)
         ])
 
-        connection.commit()
+        db.commit()
 
 
 def count_user_memory(user_id):
 
-    with sqlite3.connect(MEMORY_DB) as connection:
+    with sqlite3.connect(MEMORY_DB) as db:
 
-        result = connection.execute("""
+        result = db.execute("""
             SELECT COUNT(*)
             FROM conversation_memory
             WHERE user_id = ?
@@ -362,16 +394,16 @@ def count_user_memory(user_id):
 
 def delete_user_memory(user_id):
 
-    with sqlite3.connect(MEMORY_DB) as connection:
+    with sqlite3.connect(MEMORY_DB) as db:
 
-        connection.execute("""
+        db.execute("""
             DELETE FROM conversation_memory
             WHERE user_id = ?
         """, (
             str(user_id),
         ))
 
-        connection.commit()
+        db.commit()
 
 
 # ==========================================
@@ -380,9 +412,9 @@ def delete_user_memory(user_id):
 
 def is_dm_enabled(user_id, guild_id):
 
-    with sqlite3.connect(MEMORY_DB) as connection:
+    with sqlite3.connect(MEMORY_DB) as db:
 
-        result = connection.execute("""
+        result = db.execute("""
             SELECT enabled
             FROM dm_preferences_v2
             WHERE user_id = ?
@@ -397,9 +429,9 @@ def is_dm_enabled(user_id, guild_id):
 
 def set_dm_preference(user_id, guild_id, enabled):
 
-    with sqlite3.connect(MEMORY_DB) as connection:
+    with sqlite3.connect(MEMORY_DB) as db:
 
-        connection.execute("""
+        db.execute("""
             INSERT INTO dm_preferences_v2
             (user_id, guild_id, enabled)
             VALUES (?, ?, ?)
@@ -412,7 +444,7 @@ def set_dm_preference(user_id, guild_id, enabled):
             int(enabled)
         ))
 
-        connection.commit()
+        db.commit()
 
 
 # ==========================================
@@ -434,8 +466,9 @@ async def send_member_dm(
 
     if not is_dm_enabled(recipient.id, guild_id):
         return False, (
-            f"{recipient.display_name} hasn't enabled "
-            "DMs from Eris in this server."
+            f"{recipient.display_name} hasn't enabled DMs "
+            "from Eris in this server. They can use "
+            "`!dmoptin` first."
         )
 
     message_text = message_text.strip()
@@ -448,18 +481,22 @@ async def send_member_dm(
 
     try:
 
+        safe_text = discord.utils.escape_mentions(
+            message_text
+        )
+
         await recipient.send(
             "🦋 **A private message delivered by Eris**\n\n"
             f"Requested by: **{requester.display_name}**\n\n"
-            f"{message_text}\n\n"
-            "— Eris Arcane 🩵"
+            f"{safe_text}\n\n"
+            "— Eris Arcane 🩵",
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
         logger.info(
-            "DM delivered | requester=%s recipient=%s guild=%s",
+            "DM delivered | requester=%s recipient=%s",
             requester.id,
-            recipient.id,
-            guild_id
+            recipient.id
         )
 
         return True, "Message delivered successfully! 🩵"
@@ -468,8 +505,7 @@ async def send_member_dm(
 
         return False, (
             "I couldn't deliver the DM. "
-            "The member's Discord privacy settings "
-            "may be blocking me."
+            "Their Discord privacy settings may be blocking me."
         )
 
     except discord.HTTPException:
@@ -480,77 +516,94 @@ async def send_member_dm(
 
 
 # ==========================================
-# MEMBER MENTION SYSTEM
+# MEMBER PING SYSTEM
 # ==========================================
 
 async def mention_member(message, member, text):
 
     if member.bot:
-        return False
+        return False, "I can't ping another bot."
 
-    if member.id == bot.user.id:
-        return False
+    if bot.user and member.id == bot.user.id:
+        return False, "I can't ping myself."
 
-    await message.reply(
-        f"{member.mention} {text}",
-        mention_author=False,
-        allowed_mentions=discord.AllowedMentions(
-            users=[member],
-            replied_user=False
-        )
+    text = discord.utils.escape_mentions(
+        text.strip()
     )
 
-    return True
+    if not text:
+        return False, "Please include a message."
+
+    try:
+
+        await message.channel.send(
+            f"{member.mention} {text}",
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False,
+                users=[member],
+                roles=False,
+                replied_user=False
+            )
+        )
+
+        logger.info(
+            "Member ping sent | requester=%s target=%s",
+            message.author.id,
+            member.id
+        )
+
+        return True, "Member ping sent! 🩵"
+
+    except discord.Forbidden:
+
+        return False, (
+            "I couldn't send the ping. "
+            "Please check my channel permissions."
+        )
+
+    except discord.HTTPException:
+
+        logger.exception("Mention failed.")
+
+        return False, "Discord couldn't send the ping."
 
 
 # ==========================================
-# NATURAL LANGUAGE DM / MENTION
+# NATURAL LANGUAGE DM AND PING REQUESTS
 # ==========================================
 
 async def handle_natural_request(message):
 
-    if not message.guild:
-        return False
-
-    if not bot.user:
+    if not message.guild or not bot.user:
         return False
 
     if bot.user not in message.mentions:
         return False
 
-    # Require permission to deliver messages.
-    if not message.author.guild_permissions.manage_messages:
-        return False
-
     targets = [
-        member
-        for member in message.mentions
+        member for member in message.mentions
         if member.id != bot.user.id
     ]
 
     if len(targets) != 1:
         return False
 
-    content = message.content
-
     match = re.search(
-        r"\b(dm|mention)\b",
-        content,
+        r"\b(dm|mention|ping)\b",
+        message.content,
         re.IGNORECASE
     )
 
     if not match:
         return False
 
-    # Require a colon to clearly separate the message.
-    remaining = content[match.end():]
+    remaining = message.content[match.end():]
 
     if ":" not in remaining:
         return False
 
     text = remaining.split(":", 1)[1].strip()
 
-    # Remove Discord mention syntax from message content.
     text = re.sub(
         r"<@!?\d+>",
         "",
@@ -560,25 +613,185 @@ async def handle_natural_request(message):
     if not text:
         return False
 
-    # Prevent rapid repeated natural-language requests.
-    now = time.monotonic()
+    target = targets[0]
+    action = match.group(1).lower()
 
-    last_sent = natural_dm_timestamps[message.author.id]
+    if action == "dm":
 
-    if now - last_sent < NATURAL_DM_COOLDOWN:
+        key = (message.author.id, target.id, "dm")
 
-        await message.reply(
-            "Please wait a little before sending another request. 🦋",
-            mention_author=False
+        now = asyncio.get_running_loop().time()
+
+        if now - dm_timestamps[key] < DM_COOLDOWN:
+            await message.reply(
+                "Wait a little before sending another DM request. 🦋",
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+            return True
+
+        dm_timestamps[key] = now
+
+        success, result = await send_member_dm(
+            message.author,
+            target,
+            text,
+            message.guild.id
         )
 
-        return True
+    else:
 
-    natural_dm_timestamps[message.author.id] = now
+        key = (message.author.id, target.id, "ping")
 
-    target = targets[0]
+        now = asyncio.get_running_loop().time()
 
-    action = match.group(1).lower()
+        if now - mention_timestamps[key] < MENTION_COOLDOWN:
+            await message.reply(
+                "Wait a little before sending another ping. 🦋",
+                mention_author=False,
+                allowed_mentions=discord.AllowedMentions.none()
+            )
+            return True
+
+        mention_timestamps[key] = now
+
+        success, result = await mention_member(
+            message,
+            target,
+            text
+        )
+
+    # The actual ping has already been sent.
+    # Only confirm the result.
+    await message.reply(
+        ("🩵 " if success else "⚠️ ") + result,
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+    return True
+
+
+# ==========================================
+# NATURAL CHAT DM / PING (ACTION TAGS)
+# ==========================================
+
+def find_members(guild, name):
+    """Find members by name. Returns a list (1 = clear match,
+    more than 1 = ambiguous, 0 = not found)."""
+
+    query = name.lower().strip()
+
+    if not query:
+        return []
+
+    exact, first, prefix = [], [], []
+
+    for member in guild.members:
+
+        if member.bot:
+            continue
+
+        names = {
+            member.display_name.lower(),
+            member.name.lower()
+        }
+
+        global_name = getattr(member, "global_name", None)
+
+        if global_name:
+            names.add(global_name.lower())
+
+        if query in names:
+            exact.append(member)
+
+        elif query in {n.split()[0] for n in names if n.split()}:
+            first.append(member)
+
+        elif len(query) >= 3 and any(
+            n.startswith(query) for n in names
+        ):
+            prefix.append(member)
+
+    for tier in (exact, first, prefix):
+        if tier:
+            return tier
+
+    return []
+
+
+async def run_action(message, action, name, text):
+    """Run a DM / ping requested in natural chat.
+    Uses the same safety rules as !dm and !mention."""
+
+    no_mentions = discord.AllowedMentions.none()
+
+    async def say(content):
+        await message.reply(
+            content,
+            mention_author=False,
+            allowed_mentions=no_mentions
+        )
+
+    if not message.guild:
+        await say("I can only do that inside a server. 🦋")
+        return
+
+    action = action.lower()
+    name = name.strip().strip("@").strip()
+
+    if not name or name.lower() in ("everyone", "here"):
+        await say("Please tell me exactly which member. 🦋")
+        return
+
+    mention_match = re.fullmatch(r"<@!?(\d+)>", name)
+
+    if mention_match:
+        member = message.guild.get_member(
+            int(mention_match.group(1))
+        )
+        matches = [member] if member else []
+    else:
+        matches = find_members(message.guild, name)
+
+    if not matches:
+        await say(
+            "I couldn't find "
+            f"**{discord.utils.escape_mentions(name)}** "
+            "in this server. 🦋"
+        )
+        return
+
+    if len(matches) > 1:
+        await say(
+            "I found more than one member with that name. "
+            "Please mention them directly. 🦋"
+        )
+        return
+
+    target = matches[0]
+
+    text = re.sub(r"<@!?\d+>", "", text).strip()
+
+    if not text:
+        await say("Please include a message. 🩵")
+        return
+
+    if action == "dm":
+        timestamps = dm_timestamps
+        cooldown = DM_COOLDOWN
+    else:
+        timestamps = mention_timestamps
+        cooldown = MENTION_COOLDOWN
+
+    key = (message.author.id, target.id, action)
+    now = asyncio.get_running_loop().time()
+
+    if now - timestamps[key] < cooldown:
+        await say("Wait a little before sending another request. 🦋")
+        return
+
+    timestamps[key] = now
 
     if action == "dm":
 
@@ -591,25 +804,13 @@ async def handle_natural_request(message):
 
     else:
 
-        success = await mention_member(
+        success, result = await mention_member(
             message,
             target,
-            text
+            f"({message.author.display_name} says) {text}"
         )
 
-        result = (
-            "Member mentioned successfully! 🩵"
-            if success
-            else "I couldn't mention that member."
-        )
-
-    await message.reply(
-        ("🩵 " if success else "⚠️ ") + result,
-        mention_author=False,
-        allowed_mentions=discord.AllowedMentions.none()
-    )
-
-    return True
+    await say(("🩵 " if success else "⚠️ ") + result)
 
 
 # ==========================================
@@ -652,23 +853,22 @@ async def should_eris_reply(message):
     if message.author.bot:
         return False
 
-    # Reply to DMs.
+    # Eris chats with people who DM her.
     if isinstance(message.channel, discord.DMChannel):
         return True
 
     if bot.user is None:
         return False
 
-    # Ignore messages mentioning other members
-    # unless Eris herself is also mentioned.
+    # Reply when Eris is mentioned.
     if bot.user in message.mentions:
         return True
 
-    # Ignore ordinary conversations.
+    # Ignore conversations involving other members.
     if message.mentions:
         return False
 
-    # Reply to Eris.
+    # Reply to direct replies to Eris.
     if await is_reply_to_eris(message):
         return True
 
@@ -703,12 +903,7 @@ def is_temporary_gemini_error(error):
     if isinstance(error, errors.APIError):
 
         return error.code in (
-            408,
-            429,
-            500,
-            502,
-            503,
-            504
+            408, 429, 500, 502, 503, 504
         )
 
     return False
@@ -729,7 +924,6 @@ async def generate_eris_response(message):
 
     async with conversation_locks[user_id]:
 
-        # Load shared cross-server memory.
         history = load_user_memory(
             user_id,
             user_text
@@ -737,24 +931,29 @@ async def generate_eris_response(message):
 
         contents = []
 
-        # Add previous conversations.
         for role, text in history:
 
             contents.append(
                 types.Content(
                     role=role,
-                    parts=[
-                        types.Part(text=text)
-                    ]
+                    parts=[types.Part(text=text)]
                 )
             )
 
-        # Add current message and location context.
+        server_name = (
+            message.guild.name
+            if message.guild else "Private DM"
+        )
+
+        channel_name = getattr(
+            message.channel,
+            "name",
+            "Private DM"
+        )
+
         context_text = (
-            f"[Discord server: "
-            f"{message.guild.name if message.guild else 'DM'}]\n"
-            f"[Channel: "
-            f"{getattr(message.channel, 'name', 'Private DM')}]\n"
+            f"[Discord server: {server_name}]\n"
+            f"[Channel: {channel_name}]\n"
             f"[Member: {message.author.display_name}]\n\n"
             f"{user_text}"
         )
@@ -762,9 +961,7 @@ async def generate_eris_response(message):
         contents.append(
             types.Content(
                 role="user",
-                parts=[
-                    types.Part(text=context_text)
-                ]
+                parts=[types.Part(text=context_text)]
             )
         )
 
@@ -788,10 +985,9 @@ async def generate_eris_response(message):
                 try:
 
                     logger.info(
-                        "Gemini request: model=%s attempt=%s/%s user=%s",
+                        "Gemini request | model=%s attempt=%s user=%s",
                         model,
                         attempt,
-                        MAX_RETRIES,
                         message.author
                     )
 
@@ -807,24 +1003,16 @@ async def generate_eris_response(message):
                     answer = response.text
 
                     if not answer or not answer.strip():
-
                         raise ValueError(
                             "Gemini returned an empty response."
                         )
 
                     answer = answer.strip()
 
-                    # Save the original user message,
-                    # not the internal Discord context.
                     save_user_exchange(
                         user_id,
                         user_text,
-                        answer
-                    )
-
-                    logger.info(
-                        "Conversation saved for user %s",
-                        user_id
+                        ACTION_RE.sub("", answer).strip() or "Okay! 🦋"
                     )
 
                     return answer
@@ -832,9 +1020,8 @@ async def generate_eris_response(message):
                 except asyncio.TimeoutError:
 
                     logger.warning(
-                        "%s timed out on attempt %s",
-                        model,
-                        attempt
+                        "%s timed out.",
+                        model
                     )
 
                 except Exception as exc:
@@ -864,17 +1051,10 @@ async def generate_eris_response(message):
                         )
                     ]
 
-                    logger.warning(
-                        "Retrying %s in %s seconds",
-                        model,
-                        delay
-                    )
-
                     await asyncio.sleep(delay)
 
             logger.warning(
-                "%s failed. Switching to backup model.",
-                model
+                "Switching to fallback model."
             )
 
         raise RuntimeError(
@@ -893,11 +1073,7 @@ async def send_eris_message(message, response):
 
     chunks = [
         response[i:i + DISCORD_MESSAGE_LIMIT]
-        for i in range(
-            0,
-            len(response),
-            DISCORD_MESSAGE_LIMIT
-        )
+        for i in range(0, len(response), DISCORD_MESSAGE_LIMIT)
     ]
 
     allowed_mentions = discord.AllowedMentions.none()
@@ -933,11 +1109,12 @@ async def on_ready():
     logger.info("Eris age: %s days", get_eris_age())
     logger.info("Primary model: %s", MODEL_NAME)
     logger.info("Backup model: %s", FALLBACK_MODEL)
-    logger.info("Connected servers: %s", len(bot.guilds))
+    logger.info("Servers: %s", len(bot.guilds))
     logger.info("Permanent memory: ENABLED")
     logger.info("Cross-server memory: ENABLED")
-    logger.info("DM system: ENABLED")
-    logger.info("Mention system: ENABLED")
+    logger.info("Private DM chatting: ENABLED")
+    logger.info("DM delivery: ENABLED")
+    logger.info("Member pings: ENABLED")
     logger.info("=" * 45)
 
 
@@ -948,13 +1125,13 @@ async def on_ready():
 @bot.event
 async def on_message(message):
 
-    # Process commands first.
-    await bot.process_commands(message)
-
     if message.author.bot:
         return
 
-    # Handle explicit DM and mention requests.
+    # Commands first.
+    await bot.process_commands(message)
+
+    # Handle natural-language DM and ping requests.
     if await handle_natural_request(message):
         return
 
@@ -967,15 +1144,35 @@ async def on_message(message):
 
             response = await generate_eris_response(message)
 
-        await send_eris_message(
-            message,
-            response
-        )
+        actions = ACTION_RE.findall(response)
+        visible = ACTION_RE.sub("", response).strip()
+
+        if visible:
+            await send_eris_message(message, visible)
+        elif actions:
+            await send_eris_message(message, "On it! 🦋")
+
+        if actions:
+
+            action, name, text = actions[0]
+
+            try:
+                await run_action(message, action, name, text)
+
+            except Exception:
+
+                logger.exception("Natural action failed.")
+
+                await message.reply(
+                    "⚠️ I couldn't finish that request. 🦋",
+                    mention_author=False,
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
 
     except Exception:
 
         logger.exception(
-            "Error while responding to message."
+            "Error while responding."
         )
 
         try:
@@ -1006,21 +1203,21 @@ async def eris_command(ctx):
     await ctx.reply(
         "୨୧ 𝑯𝒆𝒍𝒍𝒐! 𝑰'𝒎 𝑬𝒓𝒊𝒔! 🦋\n\n"
         "I'm Eris Arcane, your little magical companion! 🩵\n\n"
-
         "**My commands:**\n"
         "`!eris` - Meet me\n"
         "`!age` - Check my age\n"
-        "`!memory` - Check your saved memories\n"
+        "`!memory` - Check saved memories\n"
         "`!reset` - Reset your conversation history\n"
-        "`!dmoptin` - Allow my DMs\n"
-        "`!dmoptout` - Disable my DMs\n"
+        "`!dmoptin` - Allow requested DMs\n"
+        "`!dmoptout` - Disable requested DMs\n"
+        "`!dmstatus [@member]` - Check DM permission\n"
         "`!dm @member message` - Send a DM\n"
-        "`!mention @member message` - Mention a member\n\n"
-
-        "Mention me or reply to my message "
-        "to talk with me! ✨",
-
-        mention_author=False
+        "`!mention @member message` - Ping a member\n\n"
+        "You can also ask naturally, like: "
+        "`@Eris anku ko dm kar ki aaja vc me` 🦋\n\n"
+        "You can also open my private inbox and chat with me! ✨",
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
     )
 
 
@@ -1031,12 +1228,11 @@ async def eris_command(ctx):
 @bot.command(name="age")
 async def age_command(ctx):
 
-    days = get_eris_age()
-
     await ctx.reply(
-        f"🦋 I'm **{days} days old!** 🩵\n"
+        f"🦋 I'm **{get_eris_age()} days old!** 🩵\n"
         "I'm still a little magical baby! ✨",
-        mention_author=False
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
     )
 
 
@@ -1050,15 +1246,13 @@ async def memory_command(ctx):
     user_id = str(ctx.author.id)
 
     async with conversation_locks[user_id]:
-
         total = count_user_memory(user_id)
 
     if total == 0:
 
         response = (
             "🦋 I don't have any saved conversations "
-            "with you yet.\n"
-            "Let's start our magical adventure! 🩵"
+            "with you yet.\nLet's start our adventure! 🩵"
         )
 
     else:
@@ -1076,12 +1270,13 @@ async def memory_command(ctx):
 
     await ctx.reply(
         response,
-        mention_author=False
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
     )
 
 
 # ==========================================
-# GLOBAL MEMORY RESET
+# RESET COMMAND
 # ==========================================
 
 @bot.command(name="reset")
@@ -1090,22 +1285,20 @@ async def reset_command(ctx):
     user_id = str(ctx.author.id)
 
     async with conversation_locks[user_id]:
-
         delete_user_memory(user_id)
 
     await ctx.reply(
-        "˚₊‧꒰ა 🩵 ໒꒱ ‧₊˚\n"
-        "**Your conversation memory has been reset!**\n\n"
+        "**Your conversation memory has been reset!** 🩵\n\n"
         "I've cleared your saved conversations "
-        "across all channels and servers.\n\n"
-        "Your DM preferences remain unchanged.\n"
-        "Let's start a fresh magical adventure! ✨",
-        mention_author=False
+        "across all channels and servers.\n"
+        "Your DM preferences remain unchanged.",
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
     )
 
 
 # ==========================================
-# DM OPT-IN COMMAND
+# DM OPT-IN
 # ==========================================
 
 @bot.command(name="dmoptin")
@@ -1119,17 +1312,16 @@ async def dm_optin(ctx):
     )
 
     await ctx.reply(
-        "˚₊‧꒰ა 🩵 ໒꒱ ‧₊˚\n"
-        "**You've enabled DMs from Eris!**\n\n"
-        "I can now deliver permitted messages "
-        "to your inbox in this server. 🦋\n\n"
+        "**You've enabled requested DMs from Eris!** 🦋\n\n"
+        "I can now deliver permitted messages to your inbox.\n"
         "Use `!dmoptout` anytime to disable them.",
-        mention_author=False
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
     )
 
 
 # ==========================================
-# DM OPT-OUT COMMAND
+# DM OPT-OUT
 # ==========================================
 
 @bot.command(name="dmoptout")
@@ -1143,10 +1335,10 @@ async def dm_optout(ctx):
     )
 
     await ctx.reply(
-        "🩵 You've disabled DMs from Eris.\n\n"
-        "I won't deliver messages to your inbox "
-        "through this server anymore.",
-        mention_author=False
+        "🩵 You've disabled requested DMs from Eris.\n"
+        "I won't deliver messages to your inbox through this server.",
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
     )
 
 
@@ -1161,12 +1353,7 @@ async def dm_optout(ctx):
     60,
     commands.BucketType.user
 )
-async def dm_command(
-    ctx,
-    member: discord.Member,
-    *,
-    text: str
-):
+async def dm_command(ctx, member: discord.Member, *, text: str):
 
     success, result = await send_member_dm(
         ctx.author,
@@ -1177,12 +1364,57 @@ async def dm_command(
 
     await ctx.reply(
         ("🩵 " if success else "⚠️ ") + result,
-        mention_author=False
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
     )
 
 
 # ==========================================
-# MEMBER MENTION COMMAND
+# DM STATUS
+# ==========================================
+
+@bot.command(name="dmstatus")
+@commands.guild_only()
+async def dm_status_command(
+    ctx,
+    member: discord.Member = None
+):
+
+    target = member or ctx.author
+
+    enabled = is_dm_enabled(
+        target.id,
+        ctx.guild.id
+    )
+
+    if target.id == ctx.author.id:
+
+        status = (
+            "enabled"
+            if enabled else
+            "disabled — use `!dmoptin` to enable"
+        )
+
+        reply = f"🦋 Your Eris DM setting is **{status}**."
+
+    else:
+
+        status = "enabled" if enabled else "disabled"
+
+        reply = (
+            f"🦋 Eris DMs for **{target.display_name}** "
+            f"are **{status}** in this server."
+        )
+
+    await ctx.reply(
+        reply,
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+# ==========================================
+# MEMBER PING COMMAND
 # ==========================================
 
 @bot.command(name="mention")
@@ -1199,18 +1431,16 @@ async def mention_command(
     text: str
 ):
 
-    success = await mention_member(
+    success, result = await mention_member(
         ctx.message,
         member,
         text
     )
 
-    if success:
-
-        await ctx.send(
-            "🦋 Member mentioned successfully!",
-            allowed_mentions=discord.AllowedMentions.none()
-        )
+    await ctx.send(
+        ("🩵 " if success else "⚠️ ") + result,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
 
 
 # ==========================================
@@ -1226,9 +1456,9 @@ async def on_command_error(ctx, error):
     if isinstance(error, commands.CommandOnCooldown):
 
         await ctx.reply(
-            f"Please wait {error.retry_after:.1f} seconds "
-            "before using that command again. 🦋",
-            mention_author=False
+            f"Please wait {error.retry_after:.1f} seconds. 🦋",
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
         return
@@ -1238,7 +1468,8 @@ async def on_command_error(ctx, error):
         await ctx.reply(
             "You're missing some information! 🩵\n"
             "Please check the command format.",
-            mention_author=False
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
         return
@@ -1247,7 +1478,8 @@ async def on_command_error(ctx, error):
 
         await ctx.reply(
             "I couldn't find that member in this server. 🦋",
-            mention_author=False
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
         return
@@ -1256,7 +1488,8 @@ async def on_command_error(ctx, error):
 
         await ctx.reply(
             "This command can only be used inside a server. 🩵",
-            mention_author=False
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
         return
@@ -1274,16 +1507,13 @@ async def on_command_error(ctx, error):
     try:
 
         await ctx.reply(
-            "Oops! Something went wrong "
-            "while using that command. 🦋",
-            mention_author=False
+            "Oops! Something went wrong. 🦋",
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
     except discord.HTTPException:
-
-        logger.exception(
-            "Could not send command error."
-        )
+        logger.exception("Could not send command error.")
 
 
 # ==========================================
@@ -1303,20 +1533,15 @@ async def main():
     try:
 
         async with bot:
-
             await bot.start(DISCORD_TOKEN)
 
     finally:
 
         try:
-
             await gemini.aio.aclose()
 
         except Exception:
-
-            logger.exception(
-                "Error closing Gemini client."
-            )
+            logger.exception("Error closing Gemini client.")
 
 
 # ==========================================
@@ -1326,15 +1551,10 @@ async def main():
 if __name__ == "__main__":
 
     try:
-
         asyncio.run(main())
 
     except KeyboardInterrupt:
-
         logger.info("Eris has been stopped.")
 
     except Exception:
-
-        logger.exception(
-            "Fatal error while starting Eris."
-        )
+        logger.exception("Fatal startup error.")

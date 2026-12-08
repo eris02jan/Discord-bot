@@ -489,8 +489,8 @@ async def send_member_dm(
 
     if not is_dm_enabled(recipient.id, guild_id):
         return False, (
-            f"{recipient.display_name} hasn't enabled "
-            "DMs from Eris in this server."
+            f"{recipient.display_name} hasn't enabled DMs from Eris "
+            "in this server yet. They need to use `!dmoptin` first."
         )
 
     message_text = message_text.strip()
@@ -503,11 +503,15 @@ async def send_member_dm(
 
     try:
 
+        # Prevent the DM body from pinging unintended users.
+        safe_message_text = discord.utils.escape_mentions(message_text)
+
         await recipient.send(
             "🦋 **A private message delivered by Eris**\n\n"
             f"Requested by: **{requester.display_name}**\n\n"
-            f"{message_text}\n\n"
-            "— Eris Arcane 🩵"
+            f"{safe_message_text}\n\n"
+            "— Eris Arcane 🩵",
+            allowed_mentions=discord.AllowedMentions.none()
         )
 
         logger.info(
@@ -541,21 +545,52 @@ async def send_member_dm(
 async def mention_member(message, member, text):
 
     if member.bot:
-        return False
+        return False, "I can't ping another bot."
 
-    if member.id == bot.user.id:
-        return False
+    if bot.user is None or member.id == bot.user.id:
+        return False, "I can't ping myself."
 
-    await message.reply(
-        f"{member.mention} {text}",
-        mention_author=False,
-        allowed_mentions=discord.AllowedMentions(
-            users=[member],
-            replied_user=False
+    # Preserve the chosen member ping, but neutralize all other
+    # mentions contained in the supplied message text.
+    safe_text = discord.utils.escape_mentions(text.strip())
+
+    if not safe_text:
+        return False, "Please include a message with the mention."
+
+    try:
+        # Send a normal channel message with an explicitly allowed
+        # user mention instead of relying on reply mention behaviour.
+        await message.channel.send(
+            content=f"{member.mention} {safe_text}",
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False,
+                users=[member],
+                roles=False,
+                replied_user=False
+            )
         )
-    )
 
-    return True
+        logger.info(
+            "Member ping sent | requester=%s target=%s channel=%s",
+            message.author.id,
+            member.id,
+            message.channel.id
+        )
+        return True, "Member ping sent. 🩵"
+
+    except discord.Forbidden:
+        logger.warning(
+            "Mention failed: missing channel permissions | channel=%s",
+            message.channel.id
+        )
+        return False, (
+            "I couldn't send the ping. Please check that I have "
+            "**View Channel** and **Send Messages** permissions here."
+        )
+
+    except discord.HTTPException as exc:
+        logger.exception("Discord rejected the mention message: %s", exc)
+        return False, "Discord couldn't send the ping. Please try again."
 
 
 # ==========================================
@@ -571,10 +606,6 @@ async def handle_natural_request(message):
         return False
 
     if bot.user not in message.mentions:
-        return False
-
-    # Require permission to deliver messages.
-    if not message.author.guild_permissions.manage_messages:
         return False
 
     targets = [
@@ -646,23 +677,20 @@ async def handle_natural_request(message):
 
     else:
 
-        success = await mention_member(
+        success, result = await mention_member(
             message,
             target,
             text
         )
 
-        result = (
-            "Member mentioned successfully! 🩵"
-            if success
-            else "I couldn't mention that member."
+    # The mention itself has already been posted to the channel.
+    # Confirm DM requests and report failed mention attempts.
+    if action == "dm" or not success:
+        await message.reply(
+            ("🩵 " if success else "⚠️ ") + result,
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none()
         )
-
-    await message.reply(
-        ("🩵 " if success else "⚠️ ") + result,
-        mention_author=False,
-        allowed_mentions=discord.AllowedMentions.none()
-    )
 
     return True
 
@@ -1069,6 +1097,7 @@ async def eris_command(ctx):
         "`!reset` - Reset your conversation history\n"
         "`!dmoptin` - Allow my DMs\n"
         "`!dmoptout` - Disable my DMs\n"
+        "`!dmstatus [@member]` - Check DM permission\n"
         "`!dm @member message` - Send a DM\n"
         "`!mention @member message` - Mention a member\n\n"
 
@@ -1237,6 +1266,38 @@ async def dm_command(
 
 
 # ==========================================
+# DM STATUS COMMAND
+# ==========================================
+
+@bot.command(name="dmstatus")
+@commands.guild_only()
+async def dm_status_command(ctx, member: discord.Member = None):
+
+    target = member or ctx.author
+    enabled = is_dm_enabled(target.id, ctx.guild.id)
+
+    if target.id == ctx.author.id:
+        status = (
+            "enabled — members can request Eris to DM you"
+            if enabled else
+            "disabled — use `!dmoptin` to allow Eris DMs"
+        )
+        reply = f"🦋 Your Eris DM setting is **{status}**."
+    else:
+        status = "enabled" if enabled else "disabled"
+        reply = (
+            f"🦋 Eris DMs for **{target.display_name}** are "
+            f"**{status}** in this server."
+        )
+
+    await ctx.reply(
+        reply,
+        mention_author=False,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
+
+
+# ==========================================
 # MEMBER MENTION COMMAND
 # ==========================================
 
@@ -1254,18 +1315,16 @@ async def mention_command(
     text: str
 ):
 
-    success = await mention_member(
+    success, result = await mention_member(
         ctx.message,
         member,
         text
     )
 
-    if success:
-
-        await ctx.send(
-            "🦋 Member mentioned successfully!",
-            allowed_mentions=discord.AllowedMentions.none()
-        )
+    await ctx.send(
+        ("🩵 " if success else "⚠️ ") + result,
+        allowed_mentions=discord.AllowedMentions.none()
+    )
 
 
 # ==========================================

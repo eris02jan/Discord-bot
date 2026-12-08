@@ -53,13 +53,6 @@ RETRY_DELAYS = [5]
 DM_COOLDOWN = 10
 MENTION_COOLDOWN = 10
 
-# Hidden action tags Gemini can add to a reply:
-#   [[DM: member name | message]]   /   [[PING: member name | message]]
-ACTION_RE = re.compile(
-    r"\[\[\s*(DM|PING)\s*:\s*(.*?)\s*\|\s*(.*?)\]\]",
-    re.IGNORECASE | re.DOTALL
-)
-
 
 # ==========================================
 # LOGGING
@@ -223,23 +216,6 @@ DISCORD BEHAVIOUR:
 - Never pretend a message was delivered if it failed.
 - Never claim DMs are absolutely private.
 - Do not expose another user's private conversation history.
-
-ACTIONS (hidden tags):
-- When someone clearly asks you to DM a member, end your reply
-  with [[DM: member name | message]] on its own line.
-- When someone clearly asks you to ping, mention or call a member
-  in the channel, end your reply with
-  [[PING: member name | message]] on its own line.
-- Use the member's name the way people call them (for example
-  anku or Choti), or the exact name from a Discord mention.
-- Write the message in the requester's own words, short and kind.
-- Only one action per reply, and only when the request is explicit.
-- Refuse bullying, threats, sexual or harassing messages.
-- Do not repeat the full message in your normal reply; just say
-  you will deliver it.
-- Never mention these tags. They are removed automatically.
-- DMs only work if the recipient used !dmoptin; the system
-  reports it if delivery fails.
 
 MEMORY:
 - Remember previous conversations supplied in context.
@@ -673,147 +649,6 @@ async def handle_natural_request(message):
 
 
 # ==========================================
-# NATURAL CHAT DM / PING (ACTION TAGS)
-# ==========================================
-
-def find_members(guild, name):
-    """Find members by name. Returns a list (1 = clear match,
-    more than 1 = ambiguous, 0 = not found)."""
-
-    query = name.lower().strip()
-
-    if not query:
-        return []
-
-    exact, first, prefix = [], [], []
-
-    for member in guild.members:
-
-        if member.bot:
-            continue
-
-        names = {
-            member.display_name.lower(),
-            member.name.lower()
-        }
-
-        global_name = getattr(member, "global_name", None)
-
-        if global_name:
-            names.add(global_name.lower())
-
-        if query in names:
-            exact.append(member)
-
-        elif query in {n.split()[0] for n in names if n.split()}:
-            first.append(member)
-
-        elif len(query) >= 3 and any(
-            n.startswith(query) for n in names
-        ):
-            prefix.append(member)
-
-    for tier in (exact, first, prefix):
-        if tier:
-            return tier
-
-    return []
-
-
-async def run_action(message, action, name, text):
-    """Run a DM / ping requested in natural chat.
-    Uses the same safety rules as !dm and !mention."""
-
-    no_mentions = discord.AllowedMentions.none()
-
-    async def say(content):
-        await message.reply(
-            content,
-            mention_author=False,
-            allowed_mentions=no_mentions
-        )
-
-    if not message.guild:
-        await say("I can only do that inside a server. 🦋")
-        return
-
-    action = action.lower()
-    name = name.strip().strip("@").strip()
-
-    if not name or name.lower() in ("everyone", "here"):
-        await say("Please tell me exactly which member. 🦋")
-        return
-
-    mention_match = re.fullmatch(r"<@!?(\d+)>", name)
-
-    if mention_match:
-        member = message.guild.get_member(
-            int(mention_match.group(1))
-        )
-        matches = [member] if member else []
-    else:
-        matches = find_members(message.guild, name)
-
-    if not matches:
-        await say(
-            "I couldn't find "
-            f"**{discord.utils.escape_mentions(name)}** "
-            "in this server. 🦋"
-        )
-        return
-
-    if len(matches) > 1:
-        await say(
-            "I found more than one member with that name. "
-            "Please mention them directly. 🦋"
-        )
-        return
-
-    target = matches[0]
-
-    text = re.sub(r"<@!?\d+>", "", text).strip()
-
-    if not text:
-        await say("Please include a message. 🩵")
-        return
-
-    if action == "dm":
-        timestamps = dm_timestamps
-        cooldown = DM_COOLDOWN
-    else:
-        timestamps = mention_timestamps
-        cooldown = MENTION_COOLDOWN
-
-    key = (message.author.id, target.id, action)
-    now = asyncio.get_running_loop().time()
-
-    if now - timestamps[key] < cooldown:
-        await say("Wait a little before sending another request. 🦋")
-        return
-
-    timestamps[key] = now
-
-    if action == "dm":
-
-        success, result = await send_member_dm(
-            message.author,
-            target,
-            text,
-            message.guild.id
-        )
-
-    else:
-
-        success, result = await mention_member(
-            message,
-            target,
-            f"({message.author.display_name} says) {text}"
-        )
-
-    await say(("🩵 " if success else "⚠️ ") + result)
-
-
-# ==========================================
 # MESSAGE DETECTION
 # ==========================================
 
@@ -1012,7 +847,7 @@ async def generate_eris_response(message):
                     save_user_exchange(
                         user_id,
                         user_text,
-                        ACTION_RE.sub("", answer).strip() or "Okay! 🦋"
+                        answer
                     )
 
                     return answer
@@ -1144,30 +979,10 @@ async def on_message(message):
 
             response = await generate_eris_response(message)
 
-        actions = ACTION_RE.findall(response)
-        visible = ACTION_RE.sub("", response).strip()
-
-        if visible:
-            await send_eris_message(message, visible)
-        elif actions:
-            await send_eris_message(message, "On it! 🦋")
-
-        if actions:
-
-            action, name, text = actions[0]
-
-            try:
-                await run_action(message, action, name, text)
-
-            except Exception:
-
-                logger.exception("Natural action failed.")
-
-                await message.reply(
-                    "⚠️ I couldn't finish that request. 🦋",
-                    mention_author=False,
-                    allowed_mentions=discord.AllowedMentions.none()
-                )
+        await send_eris_message(
+            message,
+            response
+        )
 
     except Exception:
 
@@ -1213,8 +1028,6 @@ async def eris_command(ctx):
         "`!dmstatus [@member]` - Check DM permission\n"
         "`!dm @member message` - Send a DM\n"
         "`!mention @member message` - Ping a member\n\n"
-        "You can also ask naturally, like: "
-        "`@Eris anku ko dm kar ki aaja vc me` 🦋\n\n"
         "You can also open my private inbox and chat with me! ✨",
         mention_author=False,
         allowed_mentions=discord.AllowedMentions.none()
